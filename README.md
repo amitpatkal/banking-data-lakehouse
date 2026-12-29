@@ -3,19 +3,20 @@
 ## Project map
 
 The [shared design](https://chatgpt.com/s/t_6b339f3821b48191b7d2b53a0e15b9d7)
-describes a proposed migration. Only the local file source is implemented here.
+describes a proposed migration. The local source uses synthetic files and PostgreSQL.
 
 | Stage | Purpose | Status |
 | --- | --- | --- |
 | Phase 1 · environment | [Installed versions](PHASE_1_VERSIONS.md) | Python dependencies for Phase 2 checked. Service availability unverified. |
 | Phase 2 · source data | Generate linked synthetic banking CSVs in place of live source exports | Local generator and checks available |
-| Ingestion and Bronze | Land source files and eventual Oracle/Hadoop extracts in S3 using Glue, preserving the original data | Planned |
+| Phase 3 · source database | Load clean CSVs into local PostgreSQL and reconcile the ledger | Implemented |
+| Phase 4 · ingestion and Phase 5 · Bronze | Land source files and eventual Oracle/Hadoop extracts in S3 using Glue, preserving the original data | Planned |
 | Silver | Validate, deduplicate and standardize in Databricks with PySpark | Planned |
 | Gold | Build Delta Lake aggregates such as daily successful debit volume and failed attempt rates | Planned |
 | Serving | Use Snowflake, Redshift and dbt for reporting | Planned |
 
 The design also proposes Step Functions for orchestration and Jenkins with Git for CI/CD.
-The local CSVs are inputs to future ingestion. No cloud resources or live banking connections
+PostgreSQL stands in for the proposed Oracle source. No cloud resources or live banking connections
 are used. Before AWS ingestion, check access to the intended AWS account, region, S3
 destination and Glue role.
 
@@ -111,3 +112,56 @@ The answer key identifies the affected file, one-based data row excluding the he
 record ID, field, original value and injected value. Duplicate entries point to
 the extra copy. One defect can cause several downstream validation errors.
 A failed payment is valid source data and should remain available for reporting.
+
+## Phase 3 walkthrough
+
+The local PostgreSQL 16 database is named `banking_source`. Its `banking` schema
+models the relational source for later extraction. This exercises relational
+loading and SQL checks. Oracle-specific features and connectivity remain untested.
+
+Run from the project root with the Phase 2 virtual environment and clean files.
+The script uses Postgres.app on this Mac. For another installation, set
+`PG_BIN` to the directory containing the PostgreSQL 16 server and client binaries.
+
+```sh
+./source_db/local.sh load
+./source_db/local.sh check
+TEST_SOURCE_DB=1 venv/bin/python -m pytest tests -q
+```
+
+1. The [launcher](source_db/local.sh) validates the clean files with the Phase 2
+   default of ten attempts per account. It initializes a private instance in
+   Git-ignored `data/postgres/` on first use. It uses a local Unix socket and
+   macOS user identity. No TCP listener or cloud credentials are needed.
+2. The [load](source_db/load.sql) **replaces all rows in the six source tables**
+   in one transaction. Use it only for a snapshot refresh. It checks CSV headers,
+   loads parents before children and enforces primary keys, foreign keys and
+   value constraints. Monetary columns use exact decimals. Keep the separate
+   dirty files for Silver.
+3. The [SQL check](source_db/check.sql) verifies account ownership, attempt
+   counts and balances before commit. It adds successful credits, subtracts
+   successful debits and leaves balances unchanged for failed payments.
+   Any load or reconciliation error rolls back the refresh.
+4. The optional integration tests compare all six row counts to the CSVs and
+   test a one-rupee discrepancy inside a transaction that never commits.
+
+### Explore the data
+
+Run `./source_db/local.sh sql` to open psql. Try this query to see how frequently
+payment attempts failed on each channel in this simulation.
+
+```sql
+SELECT channel, count(*) AS attempts,
+       count(*) FILTER (WHERE status = 'FAILED') AS failed,
+       round(100.0 * count(*) FILTER (WHERE status = 'FAILED') / count(*), 2) AS failed_pct
+FROM banking.transactions
+GROUP BY channel
+ORDER BY failed_pct DESC;
+```
+
+Type `\q` to leave psql. Use `./source_db/local.sh status` to inspect the instance
+and `./source_db/local.sh stop` to shut it down. The data persists.
+The commands `start`, `check` and `sql` start a stopped instance without refreshing tables.
+
+For Phase 4, export a consistent snapshot locally and reconcile counts before
+uploading to S3. A remote Glue job cannot reach this local socket.
